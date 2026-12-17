@@ -1,0 +1,163 @@
+name: Build QCA6174A Wi-Fi & Rome BT (Killer 1435) x86_64 for Ventura
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Build configuration (used for Xcode projects & BlueToolFixup)"
+        required: false
+        default: "Release"
+        type: choice
+        options: [Release, Debug, Both]
+      scheme:
+        description: "Optional: specific Xcode scheme (leave blank to auto-detect)"
+        required: false
+        default: ""
+        type: string
+      use_classic_linker:
+        description: "Append -Wl,-ld_classic if Xcode 16 linker fails on kext"
+        required: false
+        default: false
+        type: boolean
+      fetch_firmware:
+        description: "Fetch & verify QCA6174A Wi-Fi + Rome BT firmware from linux-firmware"
+        required: false
+        default: true
+        type: boolean
+      sync_firmware_into_repo:
+        description: "Copy fetched firmware into REPO_*_FW_DIR before compiling"
+        required: false
+        default: false
+        type: boolean
+      bundle_bluetoolfixup:
+        description: "Download BlueToolFixup.kext (BrcmPatchRAM 2.7.2) into release zip"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  # Confirmed from ath10k-ioreg-safe.txt (Killer 1435 / QCNFA344A / QCA6174A hw3.2)
+  WIFI_PCI_MATCH: "0x003E168C"
+  WIFI_SUBSYS_MATCH: "0x143A1A56"
+  WIFI_BOARD_KEY: "bus=pci,vendor=168c,device=003e,subsystem-vendor=1a56,subsystem-device=143a"
+  WIFI_FW_DIR: "QCA6174/hw3.0"
+
+  # Placeholder BT USB ID (0x0CF3:0xE300) — replace after checking ioreg/lsusb in Ventura
+  BT_USB_VID_HEX: "0x0CF3"
+  BT_USB_PID_HEX: "0xE300"
+  BT_USB_VID_DEC: "3315"
+  BT_USB_PID_DEC: "58112"
+
+  # Upstream firmware & repo paths (AirportQCA bundles Rome blobs in firmware/qca/)
+  LINUX_FW_REPO: "https://gitlab.com/kernel-firmware/linux-firmware.git"
+  FW_STAGE_DIR: "staged-firmware"
+  REPO_WIFI_FW_DIR: "firmware/ath10k/QCA6174/hw3.0"
+  REPO_BT_FW_DIR: "firmware/qca"
+
+  # macOS Ventura (Darwin 22) x86_64 target
+  DEPLOYMENT_TARGET: "13.0"
+  ARCHS: "x86_64"
+  PROJECT_PATH: ""            # Optional override (.xcodeproj or .xcworkspace)
+  SCHEME_OVERRIDE: ""         # Optional override for Xcode builds
+  USE_CLASSIC_LINKER: "false"
+  BRCM_PATCHRAM_TAG: "2.7.2"
+  BUILD_DIR: "build"
+  DIST_DIR: "dist"
+
+jobs:
+  build:
+    name: Build x86_64 (${{ matrix.configuration }})
+    # Native GitHub-hosted Intel x86_64 runner (do NOT use macos-latest / arm64)
+    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Release, Debug]
+
+    steps:
+      - name: Check configuration gate
+        id: gate
+        env:
+          REQ_CONFIG: ${{ inputs.configuration }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "$REQ_CONFIG" != "Both" ] && [ "$REQ_CONFIG" != "${{ matrix.configuration }}" ]; then
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Pin Xcode 16.x & verify native x86_64 toolchain
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "Runner OS: $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+          echo "Runner Kernel: $(uname -r)"
+          echo "Runner Arch: $ARCH"
+
+          if [ "$ARCH" != "x86_64" ]; then
+            echo "::error::Expected native x86_64 Intel runner, got $ARCH"
+            exit 1
+          fi
+
+          # Prefer Xcode 16.4 (default on macos-15-intel) over Xcode 26.x if both exist
+          XCODE_APP=""
+          if [ -d "/Applications/Xcode_16.4.app" ]; then
+            XCODE_APP="/Applications/Xcode_16.4.app"
+          else
+            XCODE_APP="$(find /Applications -maxdepth 1 -type d -name 'Xcode_16*.app' | sort | tail -n 1 || true)"
+          fi
+
+          if [ -n "$XCODE_APP" ]; then
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+            echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+            echo "Pinned Xcode: $XCODE_APP"
+          else
+            echo "::warning::Xcode 16.x not found; using default $(xcode-select -p)"
+          fi
+
+          xcodebuild -version
+          xcrun clang --version | head -n 1
+          command -v xxd >/dev/null || { echo "::error::xxd is required to embed firmware blobs"; exit 1; }
+          echo "xxd: $(command -v xxd)"
+
+      - name: Fetch & verify QCA6174A Wi-Fi + Rome BT firmware
+        if: steps.gate.outputs.run == 'true' && (github.event_name != 'workflow_dispatch' || inputs.fetch_firmware)
+        env:
+          SYNC_TO_REPO: ${{ inputs.sync_firmware_into_repo }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          FW_TMP="/tmp/linux-firmware"
+          STAGE_WIFI="$GITHUB_WORKSPACE/$FW_STAGE_DIR/ath10k/$WIFI_FW_DIR"
+          STAGE_BT="$GITHUB_WORKSPACE/$FW_STAGE_DIR/qca"
+
+          rm -rf "$FW_TMP" "$GITHUB_WORKSPACE/$FW_STAGE_DIR"
+          mkdir -p "$STAGE_WIFI" "$STAGE_BT"
+
+          # Single fast sparse checkout for both Wi-Fi (QCA6174/hw3.0) and BT (qca)
+          git clone --depth 1 --filter=blob:none --sparse "$LINUX_FW_REPO" "$FW_TMP"
+          git -C "$FW_TMP" sparse-checkout set "ath10k/$WIFI_FW_DIR" qca
+          FW_COMMIT="$(git -C "$FW_TMP" rev-parse HEAD)"
+          echo "linux-firmware commit: $FW_COMMIT"
+          echo "$FW_COMMIT" > "$GITHUB_WORKSPACE/$FW_STAGE_DIR/linux-firmware-commit.txt"
+
+          # Copy Wi-Fi firmware (QCA6174/hw3.0)
+          for f in firmware-6.bin board
