@@ -1,297 +1,4 @@
-name: Build QCA6174A Wi-Fi & Rome BT (Killer 1435) x86_64 for Ventura
-
-on:
-  push:
-    branches: [main, master]
-    tags: ["v*"]
-  pull_request:
-    branches: [main, master]
-  workflow_dispatch:
-    inputs:
-      configuration:
-        description: "Build configuration (used for Xcode projects & BlueToolFixup)"
-        required: false
-        default: "Release"
-        type: choice
-        options: [Release, Debug, Both]
-      scheme:
-        description: "Optional: specific Xcode scheme (leave blank to auto-detect)"
-        required: false
-        default: ""
-        type: string
-      use_classic_linker:
-        description: "Append -Wl,-ld_classic if Xcode 16 linker fails on kext"
-        required: false
-        default: false
-        type: boolean
-      fetch_firmware:
-        description: "Fetch & verify QCA6174A Wi-Fi + Rome BT firmware from linux-firmware"
-        required: false
-        default: true
-        type: boolean
-      sync_firmware_into_repo:
-        description: "Copy fetched firmware into REPO_*_FW_DIR before compiling"
-        required: false
-        default: false
-        type: boolean
-      bundle_bluetoolfixup:
-        description: "Download BlueToolFixup.kext (BrcmPatchRAM 2.7.2) into release zip"
-        required: false
-        default: false
-        type: boolean
-
-permissions:
-  contents: read
-
-env:
-  # Confirmed from ath10k-ioreg-safe.txt (Killer 1435 / QCNFA344A / QCA6174A hw3.2)
-  WIFI_PCI_MATCH: "0x003E168C"
-  WIFI_SUBSYS_MATCH: "0x143A1A56"
-  WIFI_BOARD_KEY: "bus=pci,vendor=168c,device=003e,subsystem-vendor=1a56,subsystem-device=143a"
-  WIFI_FW_DIR: "QCA6174/hw3.0"
-
-  # Placeholder BT USB ID (0x0CF3:0xE300) — update after checking ioreg/lsusb in Ventura
-  BT_USB_VID_HEX: "0x0CF3"
-  BT_USB_PID_HEX: "0xE300"
-  BT_USB_VID_DEC: "3315"
-  BT_USB_PID_DEC: "58112"
-
-  # Upstream firmware & repo paths (AirportQCA bundles Rome blobs in firmware/qca/)
-  LINUX_FW_REPO: "https://gitlab.com/kernel-firmware/linux-firmware.git"
-  FW_STAGE_DIR: "staged-firmware"
-  REPO_WIFI_FW_DIR: "firmware/ath10k/QCA6174/hw3.0"
-  REPO_BT_FW_DIR: "firmware/qca"
-
-  # macOS Ventura (Darwin 22) x86_64 target
-  DEPLOYMENT_TARGET: "13.0"
-  ARCHS: "x86_64"
-  PROJECT_PATH: ""            # Optional override (.xcodeproj or .xcworkspace)
-  SCHEME_OVERRIDE: ""         # Optional override for Xcode builds
-  USE_CLASSIC_LINKER: "false"
-  BRCM_PATCHRAM_TAG: "2.7.2"
-  BUILD_DIR: "build"
-  DIST_DIR: "dist"
-
-jobs:
-  build:
-    name: Build x86_64 (${{ matrix.configuration }})
-    runs-on: macos-15-intel
-    strategy:
-      fail-fast: false
-      matrix:
-        configuration: [Release, Debug]
-
-    steps:
-      - name: Check configuration gate
-        id: gate
-        env:
-          REQ_CONFIG: ${{ inputs.configuration }}
-          EVENT_NAME: ${{ github.event_name }}
-          MATRIX_CONFIG: ${{ matrix.configuration }}
-        shell: bash
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REQ_CONFIG" != "Both" ] && [ "$REQ_CONFIG" != "$MATRIX_CONFIG" ]; then
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "run=true" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository
-        if: steps.gate.outputs.run == 'true'
-        uses: actions/checkout@v6
-        with:
-          submodules: recursive
-
-      - name: Pin Xcode 16.x & verify native x86_64 toolchain
-        if: steps.gate.outputs.run == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          ARCH="$(uname -m)"
-          echo "Runner OS: $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
-          echo "Runner Kernel: $(uname -r)"
-          echo "Runner Arch: $ARCH"
-
-          if [ "$ARCH" != "x86_64" ]; then
-            echo "::error::Expected native x86_64 Intel runner, got $ARCH"
-            exit 1
-          fi
-
-          XCODE_APP=""
-          if [ -d "/Applications/Xcode_16.4.app" ]; then
-            XCODE_APP="/Applications/Xcode_16.4.app"
-          else
-            XCODE_APP="$(find /Applications -maxdepth 1 -type d -name 'Xcode_16*.app' | sort | tail -n 1 || true)"
-          fi
-
-          if [ -n "$XCODE_APP" ]; then
-            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
-            echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
-            echo "Pinned Xcode: $XCODE_APP"
-          else
-            echo "::warning::Xcode 16.x not found; using default $(xcode-select -p)"
-          fi
-
-          xcodebuild -version
-          xcrun clang --version | head -n 1
-          python3 --version
-          command -v xxd >/dev/null || { echo "::error::xxd is required"; exit 1; }
-          echo "xxd: $(command -v xxd)"
-
-      - name: Fetch & verify QCA6174A Wi-Fi + Rome BT firmware
-        if: steps.gate.outputs.run == 'true' && (github.event_name != 'workflow_dispatch' || inputs.fetch_firmware)
-        env:
-          SYNC_TO_REPO: ${{ inputs.sync_firmware_into_repo }}
-        shell: python3 {0}
-        run: |
-          import hashlib
-          import os
-          import pathlib
-          import re
-          import shutil
-          import struct
-          import subprocess
-          import sys
-
-          ws = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
-          fw_repo = os.environ["LINUX_FW_REPO"]
-          wifi_rel = os.environ["WIFI_FW_DIR"]
-          board_key = os.environ["WIFI_BOARD_KEY"].encode("ascii")
-          stage = ws / os.environ["FW_STAGE_DIR"]
-          fw_tmp = pathlib.Path("/tmp/linux-firmware")
-          stage_wifi = stage / "ath10k" / wifi_rel
-          stage_bt = stage / "qca"
-
-          if fw_tmp.exists():
-              shutil.rmtree(fw_tmp)
-          if stage.exists():
-              shutil.rmtree(stage)
-          stage_wifi.mkdir(parents=True, exist_ok=True)
-          stage_bt.mkdir(parents=True, exist_ok=True)
-
-          # Shallow sparse checkout for QCA6174/hw3.0 Wi-Fi + qca BT only
-          subprocess.run(
-              ["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse", fw_repo, str(fw_tmp)],
-              check=True,
-          )
-          subprocess.run(
-              ["git", "-C", str(fw_tmp), "sparse-checkout", "set", f"ath10k/{wifi_rel}", "qca"],
-              check=True,
-          )
-          fw_commit = subprocess.check_output(
-              ["git", "-C", str(fw_tmp), "rev-parse", "HEAD"],
-              text=True,
-          ).strip()
-          print(f"linux-firmware commit: {fw_commit}")
-          (stage / "linux-firmware-commit.txt").write_text(f"{fw_commit}\n")
-
-          # Copy Wi-Fi blobs
-          src_wifi = fw_tmp / "ath10k" / wifi_rel
-          for name in ("firmware-6.bin", "board-2.bin"):
-              src = src_wifi / name
-              if not src.is_file():
-                  print(f"::error::Missing ath10k/{wifi_rel}/{name} at {fw_commit}")
-                  sys.exit(1)
-              shutil.copy2(src, stage_wifi / name)
-
-          if (src_wifi / "board.bin").is_file():
-              shutil.copy2(src_wifi / "board.bin", stage_wifi / "board.bin")
-
-          # Copy Bluetooth Rome 3.2 & 3.0 blobs
-          src_bt = fw_tmp / "qca"
-          bt_files = (
-              "rampatch_usb_00000302.bin",
-              "nvm_usb_00000302.bin",
-              "rampatch_usb_00000300.bin",
-              "nvm_usb_00000300.bin",
-          )
-          for name in bt_files:
-              src = src_bt / name
-              if not src.is_file():
-                  print(f"::error::Missing qca/{name} at {fw_commit}")
-                  sys.exit(1)
-              shutil.copy2(src, stage_bt / name)
-
-          def sha256(data):
-              return hashlib.sha256(data).hexdigest()
-
-          checksums = []
-
-          # Validate Wi-Fi firmware-6.bin
-          fw6 = (stage_wifi / "firmware-6.bin").read_bytes()
-          if not fw6.startswith(b"QCA-ATH10K"):
-              print("::error::firmware-6.bin missing QCA-ATH10K header magic")
-              sys.exit(1)
-          ver_match = re.search(rb"WLAN\.RM\.[A-Za-z0-9._-]+", fw6)
-          fw_ver = ver_match.group(0).decode("ascii", "replace") if ver_match else "unknown"
-          fw6_sha = sha256(fw6)
-          print(f"OK Wi-Fi: firmware-6.bin ({len(fw6)} B) version={fw_ver} sha256={fw6_sha}")
-          checksums.append(f"{fw6_sha}  ath10k/{wifi_rel}/firmware-6.bin")
-
-          # Validate Wi-Fi board-2.bin & Killer 1435 key
-          b2 = (stage_wifi / "board-2.bin").read_bytes()
-          if not b2.startswith(b"QCA-ATH10K-BOARD"):
-              print("::error::board-2.bin missing QCA-ATH10K-BOARD header magic")
-              sys.exit(1)
-          b2_sha = sha256(b2)
-          print(f"OK Wi-Fi: board-2.bin ({len(b2)} B) sha256={b2_sha}")
-          if board_key in b2:
-              print(f"OK Wi-Fi: exact Killer 1435 board key found -> {board_key.decode()}")
-          else:
-              print(f"::warning::Exact board key not found in board-2.bin: {board_key.decode()}")
-          checksums.append(f"{b2_sha}  ath10k/{wifi_rel}/board-2.bin")
-
-          if (stage_wifi / "board.bin").is_file():
-              b_sha = sha256((stage_wifi / "board.bin").read_bytes())
-              checksums.append(f"{b_sha}  ath10k/{wifi_rel}/board.bin")
-
-          # Validate Bluetooth Rome 3.2 & 3.0 headers
-          bt_pairs = (
-              ("rampatch_usb_00000302.bin", "nvm_usb_00000302.bin", 0x0302),
-              ("rampatch_usb_00000300.bin", "nvm_usb_00000300.bin", 0x0300),
-          )
-          for ramp_name, nvm_name, expected_rom in bt_pairs:
-              ramp = (stage_bt / ramp_name).read_bytes()
-              nvm = (stage_bt / nvm_name).read_bytes()
-              if len(ramp) <= 28 or len(nvm) <= 4:
-                  print(f"::error::{ramp_name} or {nvm_name} is unexpectedly small")
-                  sys.exit(1)
-
-              matched = None
-              for off in (16, 18):
-                  rom_ver, patch_ver = struct.unpack_from("<HH", ramp, off)
-                  if rom_ver == expected_rom:
-                      matched = (off, rom_ver, patch_ver)
-                      break
-              if not matched:
-                  c16 = struct.unpack_from("<HH", ramp, 16)
-                  c18 = struct.unpack_from("<HH", ramp, 18)
-                  print(f"::error::{ramp_name} ROM mismatch: expected 0x{expected_rom:04x}; off16={c16}, off18={c18}")
-                  sys.exit(1)
-
-              off, rom_ver, patch_ver = matched
-              r_sha = sha256(ramp)
-              n_sha = sha256(nvm)
-              print(f"OK BT: {ramp_name} ({len(ramp)} B) rom=0x{rom_ver:04x} patch=0x{patch_ver:04x} (off={off}) sha256={r_sha}")
-              print(f"OK BT: {nvm_name} ({len(nvm)} B) sha256={n_sha}")
-              checksums.append(f"{r_sha}  qca/{ramp_name}")
-              checksums.append(f"{n_sha}  qca/{nvm_name}")
-
-          (stage / "SHA256SUMS.txt").write_text("\n".join(checksums) + "\n")
-
-          # Optional: overwrite in-repo firmware folders before compiling
-          if os.environ.get("SYNC_TO_REPO", "").lower() == "true":
-              dst_wifi = ws / os.environ["REPO_WIFI_FW_DIR"]
-              dst_bt = ws / os.environ["REPO_BT_FW_DIR"]
-              print(f"Syncing fetched firmware into {dst_wifi} and {dst_bt}")
-              dst_wifi.mkdir(parents=True, exist_ok=True)
-              dst_bt.mkdir(parents=True, exist_ok=True)
-              for p in stage_wifi.iterdir():
-                  shutil.copy2(p, dst_wifi / p.name)
-              for p in stage_bt.iterdir():
-                  shutil.copy2(p, dst_bt / p.name)
-
-      - name: Auto-detect build system
+      - name: Auto-detect build system (all folders)
         if: steps.gate.outputs.run == 'true'
         id: detect
         shell: python3 {0}
@@ -302,68 +9,118 @@ jobs:
           import subprocess
           import sys
 
-          root = pathlib.Path(".")
-          print("Repo root:", sorted(p.name for p in root.iterdir()))
+          skip_dirs = {
+              ".git",
+              "staged-firmware",
+              "build",
+              "dist",
+              "MacKernelSDK",
+              "third_party",
+              "vendor",
+          }
+          all_files = []
+          workspaces = []
+          projects = []
+          makefiles = []
+          build_scripts = []
+
+          for dirpath, dirnames, filenames in os.walk("."):
+              rel_dir = pathlib.Path(dirpath)
+              dirnames[:] = sorted(
+                  d for d in dirnames
+                  if d not in skip_dirs and not d.endswith(".dSYM")
+              )
+
+              keep_dirs = []
+              for d in dirnames:
+                  full = str(rel_dir / d) if dirpath != "." else d
+                  if d.endswith(".xcworkspace"):
+                      workspaces.append(full)
+                  elif d.endswith(".xcodeproj"):
+                      projects.append(full)
+                  else:
+                      keep_dirs.append(d)
+              dirnames[:] = keep_dirs
+
+              for f in sorted(filenames):
+                  full = str(rel_dir / f) if dirpath != "." else f
+                  all_files.append(full)
+                  if f in ("Makefile", "makefile", "GNUmakefile"):
+                      makefiles.append(full)
+                  elif ("build" in f.lower() or "compile" in f.lower()) and f.endswith((".sh", ".py", ".command")):
+                      build_scripts.append(full)
+
+          print("=== Full Repository Tree (excluding .git / staged-firmware) ===")
+          for p in sorted(all_files + workspaces + projects):
+              print(" ", p)
+
+          readme = pathlib.Path("README.md")
+          if readme.is_file():
+              print("\n=== README.md (first 120 lines) ===")
+              lines = readme.read_text(errors="replace").splitlines()[:120]
+              print("\n".join(lines))
+
+          print("\n=== Discovery Summary ===")
+          print("Workspaces:", workspaces)
+          print("Projects:", projects)
+          print("Makefiles:", makefiles)
+          print("Build scripts:", build_scripts)
+
+          def prune_nested_makefiles(paths):
+              # Visit shallower directories first so nested sub-Makefiles aren't run twice
+              ranked = sorted((len(pathlib.Path(p).parent.parts), p) for p in paths)
+              selected = []
+              selected_dirs = []
+              for _, p in ranked:
+                  d = pathlib.Path(p).parent
+                  if any(parent == d or parent in d.parents for parent in selected_dirs):
+                      continue
+                  selected.append(p)
+                  selected_dirs.append(d)
+              return selected
 
           proj_override = os.environ.get("PROJECT_PATH", "").strip()
           mode = ""
-          found_path = proj_override
+          found_paths = []
 
-          if found_path:
-              if found_path.endswith(".xcworkspace"):
+          if proj_override:
+              if proj_override.endswith(".xcworkspace"):
                   mode = "workspace"
-              elif found_path.endswith(".xcodeproj"):
+              elif proj_override.endswith(".xcodeproj"):
                   mode = "project"
-              elif pathlib.Path(found_path).name in ("Makefile", "makefile"):
+              elif pathlib.Path(proj_override).name in ("Makefile", "makefile", "GNUmakefile"):
                   mode = "make"
               else:
-                  print(f"::error::Unsupported PROJECT_PATH: {found_path}")
+                  print(f"::error::Unsupported PROJECT_PATH: {proj_override}")
                   sys.exit(1)
-          elif pathlib.Path("Makefile").is_file():
+              found_paths = [proj_override]
+          elif makefiles:
               mode = "make"
-              found_path = "Makefile"
-          elif pathlib.Path("makefile").is_file():
-              mode = "make"
-              found_path = "makefile"
+              found_paths = prune_nested_makefiles(makefiles)
+          elif workspaces:
+              mode = "workspace"
+              found_paths = [workspaces[0]]
+          elif projects:
+              mode = "project"
+              found_paths = [projects[0]]
           else:
-              workspaces = []
-              projects = []
-              for dirpath, dirnames, _ in os.walk("."):
-                  rel = pathlib.Path(dirpath)
-                  depth = 0 if dirpath == "." else len(rel.parts)
-                  dirnames[:] = sorted(d for d in dirnames if d != ".git")
-                  if depth >= 3:
-                      dirnames[:] = []
-                      continue
-                  keep = []
-                  for d in dirnames:
-                      full = str(rel / d) if dirpath != "." else d
-                      if d.endswith(".xcworkspace"):
-                          workspaces.append(full)
-                      elif d.endswith(".xcodeproj"):
-                          projects.append(full)
-                      else:
-                          keep.append(d)
-                  dirnames[:] = keep
-
-              if workspaces:
-                  mode = "workspace"
-                  found_path = workspaces[0]
-              elif projects:
-                  mode = "project"
-                  found_path = projects[0]
-              else:
-                  print("::error::No Makefile, .xcworkspace, or .xcodeproj found.")
-                  sys.exit(1)
+              print("::error::No Makefile, .xcworkspace, or .xcodeproj found anywhere in repo.")
+              if build_scripts:
+                  print("Candidate build scripts found:", build_scripts)
+                  print("Paste the Full Repository Tree and README output above so we can wire the exact script.")
+              sys.exit(1)
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"mode={mode}\n")
-              out.write(f"path={found_path}\n")
+              out.write(f"path={found_paths[0]}\n")
 
-          print(f"Detected: {mode} ({found_path})")
+          print(f"\nSelected mode={mode}, paths={found_paths}")
 
-          if mode in ("workspace", "project"):
+          if mode == "make":
+              pathlib.Path("/tmp/makefiles.txt").write_text("\n".join(found_paths) + "\n")
+          elif mode in ("workspace", "project"):
               flag = "-workspace" if mode == "workspace" else "-project"
+              found_path = found_paths[0]
               subprocess.run(["xcodebuild", flag, found_path, "-list"], check=True)
               raw = subprocess.check_output(
                   ["xcodebuild", flag, found_path, "-list", "-json"],
@@ -376,269 +133,3 @@ jobs:
                   "\n".join(schemes) + ("\n" if schemes else "")
               )
               print("Schemes queued:", schemes)
-
-      # Uncomment if MacKernelSDK is needed and not vendored or tracked as a git submodule
-      # - name: Clone MacKernelSDK
-      #   if: steps.gate.outputs.run == 'true'
-      #   run: |
-      #     [ -d "MacKernelSDK" ] || git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git
-
-      - name: Compile Wi-Fi & BT kexts for Ventura 13.0 (${{ matrix.configuration }})
-        if: steps.gate.outputs.run == 'true'
-        env:
-          MODE: ${{ steps.detect.outputs.mode }}
-          FOUND_PATH: ${{ steps.detect.outputs.path }}
-          INPUT_SCHEME: ${{ inputs.scheme }}
-          INPUT_CLASSIC_LINKER: ${{ inputs.use_classic_linker }}
-          BUILD_CONFIG: ${{ matrix.configuration }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          OUT_DIR="$PWD/$BUILD_DIR/$BUILD_CONFIG"
-          mkdir -p "$OUT_DIR"
-
-          export MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
-          export ARCHS="$ARCHS"
-
-          if [ "$MODE" = "make" ]; then
-            if [ -f "$FOUND_PATH" ] && grep -qE '^verify:' "$FOUND_PATH"; then
-              make clean all verify
-            else
-              make
-            fi
-            find . -maxdepth 4 -name "*.kext" \
-              -not -path "./$BUILD_DIR/*" \
-              -not -path "./$DIST_DIR/*" \
-              -not -path "*/.git/*" \
-              -exec cp -R {} "$OUT_DIR/" \;
-            exit 0
-          fi
-
-          FLAG="-project"
-          if [ "$MODE" = "workspace" ]; then
-            FLAG="-workspace"
-          fi
-
-          MANUAL_SCHEME="$INPUT_SCHEME"
-          if [ -z "$MANUAL_SCHEME" ]; then
-            MANUAL_SCHEME="$SCHEME_OVERRIDE"
-          fi
-
-          SCHEMES=()
-          if [ -n "$MANUAL_SCHEME" ]; then
-            SCHEMES=("$MANUAL_SCHEME")
-          elif [ -f /tmp/schemes.txt ]; then
-            while IFS= read -r line; do
-              if [ -n "$line" ]; then
-                SCHEMES+=("$line")
-              fi
-            done < /tmp/schemes.txt
-          fi
-
-          COMMON_ARGS=(
-            "$FLAG" "$FOUND_PATH"
-            -configuration "$BUILD_CONFIG"
-            "ARCHS=$ARCHS"
-            "EXCLUDED_ARCHS=arm64 arm64e"
-            ONLY_ACTIVE_ARCH=NO
-            "MACOSX_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET"
-            CODE_SIGNING_ALLOWED=NO
-            CODE_SIGNING_REQUIRED=NO
-            'CODE_SIGN_IDENTITY='
-            "CONFIGURATION_BUILD_DIR=$OUT_DIR"
-          )
-
-          if [ "$USE_CLASSIC_LINKER" = "true" ] || [ "$INPUT_CLASSIC_LINKER" = "true" ]; then
-            echo "Enabling classic linker (-Wl,-ld_classic)."
-            COMMON_ARGS+=('OTHER_LDFLAGS=$(inherited) -Wl,-ld_classic')
-          fi
-
-          if [ "${#SCHEMES[@]}" -eq 0 ]; then
-            echo "No shared schemes found; building -alltargets."
-            xcodebuild "${COMMON_ARGS[@]}" -alltargets build
-          else
-            for S in "${SCHEMES[@]}"; do
-              echo "=== Building scheme: $S ==="
-              xcodebuild "${COMMON_ARGS[@]}" -scheme "$S" build
-            done
-          fi
-
-      - name: Verify x86_64, Ventura 13.0 KPIs, Wi-Fi PCI IDs & BT USB IDs
-        if: steps.gate.outputs.run == 'true'
-        env:
-          BUILD_CONFIG: ${{ matrix.configuration }}
-        shell: python3 {0}
-        run: |
-          import os
-          import pathlib
-          import plistlib
-          import re
-          import subprocess
-          import sys
-
-          out_dir = pathlib.Path(os.environ["BUILD_DIR"]) / os.environ["BUILD_CONFIG"]
-          pci_match = os.environ["WIFI_PCI_MATCH"].lower().replace("0x", "")
-          subsys_match = os.environ["WIFI_SUBSYS_MATCH"].lower().replace("0x", "")
-          target_vid = int(os.environ["BT_USB_VID_DEC"])
-          target_pid = int(os.environ["BT_USB_PID_DEC"])
-
-          def ver_tuple(v):
-              nums = [int(x) for x in re.findall(r"\d+", v)]
-              return tuple((nums + [0, 0, 0])[:3])
-
-          kexts = sorted(p for p in out_dir.glob("*.kext") if p.is_dir())
-          if not kexts:
-              print(f"::error::No .kext bundles found in {out_dir}")
-              sys.exit(1)
-
-          wifi_found = False
-          bt_found = False
-
-          for kext in kexts:
-              plist_path = kext / "Contents" / "Info.plist"
-              print(f"\n=== {kext.name} ===")
-              subprocess.check_call(["plutil", "-lint", str(plist_path)])
-
-              with plist_path.open("rb") as f:
-                  pl = plistlib.load(f)
-
-              print(f"Bundle ID: {pl.get('CFBundleIdentifier', '')}")
-              exec_name = pl.get("CFBundleExecutable", "")
-
-              if exec_name:
-                  bin_path = kext / "Contents" / "MacOS" / exec_name
-                  arch_list = subprocess.check_output(["lipo", "-archs", str(bin_path)], text=True).strip()
-                  print(f"Architectures: {arch_list}")
-                  if "x86_64" not in arch_list.split():
-                      print(f"::error::{bin_path} missing x86_64 slice (got: {arch_list})")
-                      sys.exit(1)
-
-                  otool_out = subprocess.check_output(["otool", "-l", str(bin_path)], text=True)
-                  for block in re.split(r"Load command \d+", otool_out):
-                      if "LC_BUILD_VERSION" in block or "LC_VERSION_MIN_MACOSX" in block:
-                          for m in re.findall(r"^\s*(?:minos|version)\s+(\d+\.\d+(?:\.\d+)?)", block, re.M):
-                              if ver_tuple(m) > (13, 0, 0):
-                                  print(f"::error::{kext.name} minos ({m}) exceeds macOS Ventura (13.0)!")
-                                  sys.exit(1)
-
-              libs = pl.get("OSBundleLibraries", {})
-              if libs:
-                  print("OSBundleLibraries (Ventura = Darwin 22.x):")
-                  for k, v in sorted(libs.items()):
-                      flag = ""
-                      if k.startswith("com.apple.kpi.") and ver_tuple(str(v)) >= (23, 0, 0):
-                          flag = "  <-- WARNING: too new for Ventura (needs <= 22.x)"
-                          print(f"::warning::{kext.name}: {k} {v} requires newer than Ventura (Darwin 22.x)")
-                      print(f"  {k}: {v}{flag}")
-
-              plist_text = subprocess.check_output(["plutil", "-p", str(plist_path)], text=True).lower()
-              if pci_match in plist_text:
-                  wifi_found = True
-                  print(f"OK Wi-Fi: Primary PCI ID 0x{pci_match.upper()} matched.")
-                  if subsys_match in plist_text:
-                      print(f"OK Wi-Fi: Killer 1435 subsystem ID 0x{subsys_match.upper()} matched.")
-              elif "0042168c" in plist_text:
-                  print(f"::warning::{kext.name} still matches QCA9377 (0x0042168C) instead of QCA6174A (0x{pci_match.upper()})!")
-
-              personalities = pl.get("IOKitPersonalities", {})
-              for name, props in personalities.items():
-                  if isinstance(props, dict) and "idVendor" in props and "idProduct" in props:
-                      bt_found = True
-                      vid, pid = props["idVendor"], props["idProduct"]
-                      tag = "MATCHES TARGET" if (vid == target_vid and pid == target_pid) else "other OEM ID"
-                      print(f"OK BT personality '{name}': idVendor={vid} (0x{vid:04X}), idProduct={pid} (0x{pid:04X}) [{tag}]")
-
-              embedded_bt = sorted(p.name for p in list(kext.rglob("*rampatch_usb*")) + list(kext.rglob("*nvm_usb*")))
-              if embedded_bt:
-                  print(f"Embedded BT firmware in {kext.name}: {embedded_bt}")
-
-          if not wifi_found:
-              print(f"::warning::No kext matched QCA6174A Wi-Fi PCI ID 0x{pci_match.upper()}.")
-          if not bt_found:
-              print("::warning::No USB Bluetooth IOKitPersonalities (idVendor/idProduct) found in built kexts.")
-
-      - name: Optionally fetch BlueToolFixup.kext (BrcmPatchRAM)
-        if: steps.gate.outputs.run == 'true' && github.event_name == 'workflow_dispatch' && inputs.bundle_bluetoolfixup
-        env:
-          BUILD_CONFIG: ${{ matrix.configuration }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          OUT_DIR="$PWD/$BUILD_DIR/$BUILD_CONFIG"
-          TAG_UPPER="$(echo "$BUILD_CONFIG" | tr '[:lower:]' '[:upper:]')"
-          ZIP_NAME="BrcmPatchRAM-${BRCM_PATCHRAM_TAG}-${TAG_UPPER}.zip"
-          URL="https://github.com/acidanthera/BrcmPatchRAM/releases/download/${BRCM_PATCHRAM_TAG}/${ZIP_NAME}"
-
-          curl -fsSL -o "/tmp/$ZIP_NAME" "$URL"
-          rm -rf /tmp/brcm_extract
-          mkdir -p /tmp/brcm_extract
-          unzip -q "/tmp/$ZIP_NAME" -d /tmp/brcm_extract
-
-          BTFX="$(find /tmp/brcm_extract -maxdepth 3 -name 'BlueToolFixup.kext' -type d | head -n 1 || true)"
-          if [ -z "$BTFX" ]; then
-            echo "::error::BlueToolFixup.kext not found inside $ZIP_NAME"
-            exit 1
-          fi
-          cp -R "$BTFX" "$OUT_DIR/"
-          echo "Bundled BlueToolFixup.kext ($TAG_UPPER $BRCM_PATCHRAM_TAG) into $OUT_DIR"
-
-      - name: Package Wi-Fi + BT kexts, firmware & checksums
-        if: steps.gate.outputs.run == 'true'
-        env:
-          BUILD_CONFIG: ${{ matrix.configuration }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$DIST_DIR"
-          SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
-          ARCHIVE="$GITHUB_WORKSPACE/$DIST_DIR/QCA6174A-1435-WiFi-BT-Ventura-x86_64-${BUILD_CONFIG}-${SHORT_SHA}.zip"
-
-          (
-            cd "$BUILD_DIR/$BUILD_CONFIG"
-            ITEMS=()
-            for item in *.kext *.app *.dSYM; do
-              if [ -e "$item" ]; then
-                ITEMS+=("$item")
-              fi
-            done
-            if [ -d "$GITHUB_WORKSPACE/$FW_STAGE_DIR" ]; then
-              rm -rf ./firmware
-              cp -R "$GITHUB_WORKSPACE/$FW_STAGE_DIR" ./firmware
-              ITEMS+=("firmware")
-            fi
-            if [ "${#ITEMS[@]}" -eq 0 ]; then
-              echo "::error::No outputs found to package in $BUILD_DIR/$BUILD_CONFIG"
-              exit 1
-            fi
-            zip -r "$ARCHIVE" "${ITEMS[@]}"
-          )
-          ls -lh "$DIST_DIR"
-
-      - name: Upload build artifact
-        if: steps.gate.outputs.run == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: QCA6174A-1435-WiFi-BT-Ventura-x86_64-${{ matrix.configuration }}
-          path: ${{ env.DIST_DIR }}/*.zip
-          if-no-files-found: error
-          retention-days: 14
-
-  release:
-    name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: Create release
-        uses: softprops/action-gh-release@v3
-        with:
-          files: release-assets/*.zip
-          generate_release_notes: true
