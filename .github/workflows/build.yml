@@ -392,39 +392,40 @@ jobs:
           cp -R "$BTFX" "$KEXT_OUT_DIR/"
           echo "Bundled BlueToolFixup.kext ($BRCM_PATCHRAM_TAG RELEASE) into $KEXT_OUT_DIR/"
 
-      - name: Package kexts, firmware & checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$DIST_DIR"
-          rm -rf /tmp/qca_pkg
-          mkdir -p /tmp/qca_pkg
+- name: Package kexts, firmware & checksums
+     shell: bash
+     run: |
+       set -euo pipefail
+       mkdir -p "$DIST_DIR"
+       rm -rf /tmp/qca_pkg
+       mkdir -p /tmp/qca_pkg
 
-          shopt -s nullglob
-          KEXTS=("$KEXT_OUT_DIR"/*.kext)
-          DSYMS=("$KEXT_OUT_DIR"/*.dSYM)
-          shopt -u nullglob
+       shopt -s nullglob
+       KEXTS=("$KEXT_OUT_DIR"/*.kext)
+       DSYMS=("$KEXT_OUT_DIR"/*.dSYM)
+       shopt -u nullglob
 
-          if [ "${#KEXTS[@]}" -eq 0 ]; then
-            echo "::error::No .kext bundles found in $KEXT_OUT_DIR/"
-            exit 1
-          fi
+       if [ "${#KEXTS[@]}" -eq 0 ]; then
+         echo "::error::No .kext bundles found in $KEXT_OUT_DIR/"
+         exit 1
+       fi
 
-          for item in "${KEXTS[@]}" "${DSYMS[@]}"; do
-            cp -R "$item" /tmp/qca_pkg/
-          done
+       cp -R "${KEXTS[@]}" /tmp/qca_pkg/
+       if [ "${#DSYMS[@]}" -gt 0 ]; then
+         cp -R "${DSYMS[@]}" /tmp/qca_pkg/
+       fi
 
-          if [ -d "$FW_STAGE_DIR" ]; then
-            cp -R "$FW_STAGE_DIR" /tmp/qca_pkg/firmware
-          fi
+       if [ -d "$FW_STAGE_DIR" ]; then
+         cp -R "$FW_STAGE_DIR" /tmp/qca_pkg/firmware
+       fi
 
-          SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
-          ARCHIVE="$GITHUB_WORKSPACE/$DIST_DIR/QCA6174A-1435-WiFi-BT-Ventura-x86_64-${SHORT_SHA}.zip"
-          (
-            cd /tmp/qca_pkg
-            zip -r "$ARCHIVE" .
-          )
-          ls -lh "$DIST_DIR"
+       SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
+       ARCHIVE="$GITHUB_WORKSPACE/$DIST_DIR/QCA6174A-1435-WiFi-BT-Ventura-x86_64-${SHORT_SHA}.zip"
+       (
+         cd /tmp/qca_pkg
+         zip -r "$ARCHIVE" .
+       )
+       ls -lh "$DIST_DIR"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
