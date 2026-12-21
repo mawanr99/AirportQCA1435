@@ -328,4 +328,129 @@ jobs:
                                   print(f"::warning::{kext.name} minos ({m}) is newer than macOS Ventura (13.0).")
 
               libs = pl.get("OSBundleLibraries", {})
-              if libs
+              if libs:
+                  print("OSBundleLibraries (Ventura = Darwin 22.x):")
+                  for k, v in sorted(libs.items()):
+                      flag = ""
+                      if k.startswith("com.apple.kpi.") and ver_tuple(str(v)) >= (23, 0, 0):
+                          flag = "  <-- WARNING: newer than Ventura (Darwin 22.x)"
+                          print(f"::warning::{kext.name}: {k} {v} targets newer than Ventura (Darwin 22.x)")
+                      print(f"  {k}: {v}{flag}")
+
+              plist_text = subprocess.check_output(["plutil", "-p", str(plist_path)], text=True).lower()
+              matched_token = next((tok for tok in pci_name_variants if tok in plist_text), None)
+              if matched_token:
+                  wifi_found = True
+                  print(f"OK Wi-Fi: QCA6174A ID matched ({matched_token}).")
+                  if subsys_match in plist_text:
+                      print(f"OK Wi-Fi: Killer 1435 subsystem ID 0x{subsys_match.upper()} matched.")
+              elif "0042168c" in plist_text or "pci168c,42" in plist_text:
+                  print(f"::warning::{kext.name} still matches QCA9377 (168c:0042) instead of QCA6174A (168c:003e)!")
+
+              personalities = pl.get("IOKitPersonalities", {})
+              if isinstance(personalities, dict):
+                  for name, props in personalities.items():
+                      if isinstance(props, dict) and "idVendor" in props and "idProduct" in props:
+                          bt_found = True
+                          vid, pid = props["idVendor"], props["idProduct"]
+                          if isinstance(vid, int) and isinstance(pid, int):
+                              tag = "MATCHES TARGET" if (vid == target_vid and pid == target_pid) else "other OEM ID"
+                              print(f"OK BT personality '{name}': idVendor={vid} (0x{vid:04X}), idProduct={pid} (0x{pid:04X}) [{tag}]")
+                          else:
+                              print(f"OK BT personality '{name}': idVendor={vid}, idProduct={pid}")
+
+              embedded_fw = sorted(
+                  p.name for pattern in ("*rampatch_usb*", "*nvm_usb*", "*firmware-6*", "*board*")
+                  for p in kext.rglob(pattern)
+              )
+              if embedded_fw:
+                  print(f"Embedded firmware in {kext.name}: {embedded_fw}")
+
+          if not wifi_found:
+              print(f"::warning::No kext matched QCA6174A Wi-Fi PCI ID 0x{pci_match.upper()} or pci168c,3e.")
+          if not bt_found:
+              print("::warning::No USB Bluetooth IOKitPersonalities (idVendor/idProduct) found in built kexts.")
+
+      - name: Optionally fetch BlueToolFixup.kext (BrcmPatchRAM)
+        if: github.event_name == 'workflow_dispatch' && inputs.bundle_bluetoolfixup
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_NAME="BrcmPatchRAM-${BRCM_PATCHRAM_TAG}-RELEASE.zip"
+          URL="https://github.com/acidanthera/BrcmPatchRAM/releases/download/${BRCM_PATCHRAM_TAG}/${ZIP_NAME}"
+
+          curl -fsSL -o "/tmp/$ZIP_NAME" "$URL"
+          rm -rf /tmp/brcm_extract
+          mkdir -p /tmp/brcm_extract
+          unzip -q "/tmp/$ZIP_NAME" -d /tmp/brcm_extract
+
+          BTFX="$(find /tmp/brcm_extract -maxdepth 3 -name 'BlueToolFixup.kext' -type d | head -n 1 || true)"
+          if [ -z "$BTFX" ]; then
+            echo "::error::BlueToolFixup.kext not found inside $ZIP_NAME"
+            exit 1
+          fi
+          cp -R "$BTFX" "$KEXT_OUT_DIR/"
+          echo "Bundled BlueToolFixup.kext ($BRCM_PATCHRAM_TAG RELEASE) into $KEXT_OUT_DIR/"
+
+      - name: Package kexts, firmware & checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$DIST_DIR"
+          rm -rf /tmp/qca_pkg
+          mkdir -p /tmp/qca_pkg
+
+          shopt -s nullglob
+          KEXTS=("$KEXT_OUT_DIR"/*.kext)
+          DSYMS=("$KEXT_OUT_DIR"/*.dSYM)
+          shopt -u nullglob
+
+          if [ "${#KEXTS[@]}" -eq 0 ]; then
+            echo "::error::No .kext bundles found in $KEXT_OUT_DIR/"
+            exit 1
+          fi
+
+          cp -R "${KEXTS[@]}" /tmp/qca_pkg/
+          if [ "${#DSYMS[@]}" -gt 0 ]; then
+            cp -R "${DSYMS[@]}" /tmp/qca_pkg/
+          fi
+
+          if [ -d "$FW_STAGE_DIR" ]; then
+            cp -R "$FW_STAGE_DIR" /tmp/qca_pkg/firmware
+          fi
+
+          SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
+          ARCHIVE="$GITHUB_WORKSPACE/$DIST_DIR/QCA6174A-1435-WiFi-BT-Ventura-x86_64-${SHORT_SHA}.zip"
+          (
+            cd /tmp/qca_pkg
+            zip -r "$ARCHIVE" .
+          )
+          ls -lh "$DIST_DIR"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: QCA6174A-1435-WiFi-BT-Ventura-x86_64
+          path: ${{ env.DIST_DIR }}/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: release-assets/*.zip
+          generate_release_notes: true
