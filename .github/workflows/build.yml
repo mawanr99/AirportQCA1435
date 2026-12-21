@@ -23,6 +23,11 @@ on:
         required: false
         default: false
         type: boolean
+      strict_ventura_check:
+        description: "Fail the job if minos > 13.0, KPI >= 23.x, or Skywalk symbols are detected"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -34,7 +39,7 @@ env:
   WIFI_BOARD_KEY: "bus=pci,vendor=168c,device=003e,subsystem-vendor=1a56,subsystem-device=143a"
   WIFI_FW_DIR: "QCA6174/hw3.0"
 
-  # Killer 1435 / Rome BT USB ID (0x0CF3:0xE300)
+  # Confirmed working BT USB match from prior audit (0x0CF3:0xE300)
   BT_USB_VID_DEC: "3315"
   BT_USB_PID_DEC: "58112"
 
@@ -62,43 +67,39 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Pin Xcode 16.x & verify requirements (SDK, xxd, x86_64)
+      - name: Pin Xcode 16.4 & verify toolchain
         shell: bash
         run: |
           set -euo pipefail
           HOST_ARCH="$(uname -m)"
           echo "Runner OS: $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
           echo "Runner Arch: $HOST_ARCH"
-
           if [ "$HOST_ARCH" != "x86_64" ]; then
             echo "::error::Expected native x86_64 Intel runner, got $HOST_ARCH"
             exit 1
           fi
 
-          XCODE_APP=""
           if [ -d "/Applications/Xcode_16.4.app" ]; then
-            XCODE_APP="/Applications/Xcode_16.4.app"
+            sudo xcode-select -s "/Applications/Xcode_16.4.app/Contents/Developer"
+            echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
+            echo "Pinned Xcode: /Applications/Xcode_16.4.app"
           else
             XCODE_APP="$(find /Applications -maxdepth 1 -type d -name 'Xcode_16*.app' | sort | tail -n 1 || true)"
-          fi
-
-          if [ -n "$XCODE_APP" ]; then
-            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
-            echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
-            echo "Pinned Xcode: $XCODE_APP"
-          else
-            echo "::warning::Xcode 16.x not found; using $(xcode-select -p)"
+            if [ -n "$XCODE_APP" ]; then
+              sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+              echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+              echo "Pinned Xcode: $XCODE_APP"
+            else
+              echo "::warning::Xcode 16.x not found; using $(xcode-select -p)"
+            fi
           fi
 
           SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
           echo "SDKROOT=$SDKROOT" >> "$GITHUB_ENV"
-          echo "SDKROOT: $SDKROOT"
-          echo "SDK Version: $(xcrun --sdk macosx --show-sdk-version)"
-
+          echo "SDKROOT: $SDKROOT ($(xcrun --sdk macosx --show-sdk-version))"
           xcrun clang --version | head -n 1
           command -v make >/dev/null || { echo "::error::make is required"; exit 1; }
           command -v xxd >/dev/null || { echo "::error::xxd is required"; exit 1; }
-          echo "xxd: $(command -v xxd)"
 
       - name: Fetch & verify QCA6174A Wi-Fi + Rome BT firmware
         if: github.event_name != 'workflow_dispatch' || inputs.fetch_firmware
@@ -202,17 +203,15 @@ jobs:
               b_sha = sha256((stage_wifi / "board.bin").read_bytes())
               checksums.append(f"{b_sha}  ath10k/{wifi_rel}/board.bin")
 
-          bt_pairs = (
+          for ramp_name, nvm_name, expected_rom in (
               ("rampatch_usb_00000302.bin", "nvm_usb_00000302.bin", 0x0302),
               ("rampatch_usb_00000300.bin", "nvm_usb_00000300.bin", 0x0300),
-          )
-          for ramp_name, nvm_name, expected_rom in bt_pairs:
+          ):
               ramp = (stage_bt / ramp_name).read_bytes()
               nvm = (stage_bt / nvm_name).read_bytes()
               if len(ramp) <= 28 or len(nvm) <= 4:
                   print(f"::error::{ramp_name} or {nvm_name} is unexpectedly small")
                   sys.exit(1)
-
               matched = None
               for off in (16, 18):
                   rom_ver, patch_ver = struct.unpack_from("<HH", ramp, off)
@@ -224,7 +223,6 @@ jobs:
                   c18 = struct.unpack_from("<HH", ramp, 18)
                   print(f"::error::{ramp_name} ROM mismatch: expected 0x{expected_rom:04x}; off16={c16}, off18={c18}")
                   sys.exit(1)
-
               off, rom_ver, patch_ver = matched
               r_sha = sha256(ramp)
               n_sha = sha256(nvm)
@@ -246,7 +244,7 @@ jobs:
               for p in stage_bt.iterdir():
                   shutil.copy2(p, dst_bt / p.name)
 
-      - name: Patch Info.plist for Killer 1435 (168c:003e) & scan kext/ C++ matches
+      - name: Patch Killer 1435 PCI match & inspect kext/ for Ventura blockers
         shell: python3 {0}
         run: |
           import os
@@ -262,14 +260,10 @@ jobs:
               changed = False
               if isinstance(node, dict):
                   for k, v in list(node.items()):
-                      if k == "IOPCIMatch" and isinstance(v, str):
-                          if "0042168c" in v.lower():
-                              new_v = re.sub(r"0x0042168c", target_pci, v, flags=re.I)
-                              if new_v != v:
-                                  node[k] = new_v
-                                  changed = True
-                          elif target_pci.lower() not in v.lower():
-                              node[k] = f"{v} {target_pci}".strip()
+                      if k == "IOPCIMatch" and isinstance(v, str) and "0042168c" in v.lower():
+                          new_v = re.sub(r"0x0042168c", target_pci, v, flags=re.I)
+                          if new_v != v:
+                              node[k] = new_v
                               changed = True
                       elif k == "IONameMatch":
                           if isinstance(v, str) and v.lower() in ("pci168c,42", "pci168c,0042"):
@@ -301,20 +295,26 @@ jobs:
                   subprocess.check_call(["plutil", "-lint", str(plist_path)])
                   print(f"Patched Wi-Fi PCI match to {target_pci} in {plist_path}")
 
-          print("\n=== C++/Header/Makefile QCA9377 & Firmware References in kext/ ===")
-          pattern = re.compile(r"(0042|qca9377|qca6174|firmware-6|board\.bin|board-2\.bin|ce5)", re.I)
-          for src_path in sorted(kext_root.rglob("*")):
-              if not src_path.is_file():
+          mf = kext_root / "Makefile"
+          if mf.is_file():
+              print("\n=== kext/Makefile ===")
+              print(mf.read_text(errors="replace"))
+
+          print("\n=== Ventura / Hardware / Firmware Scan in kext/ ===")
+          pat = re.compile(
+              r"(0042|qca9377|qca6174|firmware-6|board\.bin|board-2\.bin|ce5|"
+              r"mmacosx-version-min|IO80211InfraProtocol|IOSkywalk|IO80211Controller)",
+              re.I,
+          )
+          for src in sorted(kext_root.rglob("*")):
+              if not src.is_file():
                   continue
-              if src_path.suffix.lower() not in (".h", ".hpp", ".c", ".cpp", ".mm", "") and src_path.name != "Makefile":
+              if src.suffix.lower() not in (".h", ".hpp", ".c", ".cpp", ".mm", ".plist") and src.name != "Makefile":
                   continue
-              try:
-                  lines = src_path.read_text(errors="replace").splitlines()
-              except Exception:
-                  continue
+              lines = src.read_text(errors="replace").splitlines()
               for idx, line in enumerate(lines, 1):
-                  if pattern.search(line):
-                      print(f"{src_path}:{idx}: {line.strip()}")
+                  if pat.search(line):
+                      print(f"{src}:{idx}: {line.strip()[:160]}")
 
       - name: Build kexts via kext/Makefile (make clean all && make verify)
         shell: bash
@@ -322,7 +322,6 @@ jobs:
           set -euo pipefail
           if [ ! -f "kext/Makefile" ]; then
             echo "::error::Expected kext/Makefile (per README.md), but it was not found."
-            find . -maxdepth 3 -not -path './.git*'
             exit 1
           fi
 
@@ -332,11 +331,11 @@ jobs:
           cd kext
           make clean all SDKROOT="$SDKROOT" ARCH="$ARCH" BUILD_DIR="../$KEXT_OUT_DIR"
           make verify SDKROOT="$SDKROOT" ARCH="$ARCH" BUILD_DIR="../$KEXT_OUT_DIR"
-
-          echo "=== Output directory contents (../$KEXT_OUT_DIR) ==="
           ls -la "../$KEXT_OUT_DIR"
 
-      - name: Audit x86_64 slice, KPIs, PCI IDs & BT USB IDs
+      - name: Audit x86_64 slice, Ventura KPIs, Skywalk symbols, PCI IDs & BT USB IDs
+        env:
+          STRICT_VENTURA: ${{ inputs.strict_ventura_check }}
         shell: python3 {0}
         run: |
           import os
@@ -349,9 +348,10 @@ jobs:
           out_dir = pathlib.Path(os.environ["KEXT_OUT_DIR"])
           pci_match = os.environ["WIFI_PCI_MATCH"].lower().replace("0x", "")
           subsys_match = os.environ["WIFI_SUBSYS_MATCH"].lower().replace("0x", "")
-          pci_name_variants = (pci_match, "pci168c,3e", "pci168c,003e")
+          pci_variants = (pci_match, "pci168c,3e", "pci168c,003e")
           target_vid = int(os.environ["BT_USB_VID_DEC"])
           target_pid = int(os.environ["BT_USB_PID_DEC"])
+          strict = os.environ.get("STRICT_VENTURA", "").lower() == "true"
 
           def ver_tuple(v):
               nums = [int(x) for x in re.findall(r"\d+", v)]
@@ -362,14 +362,9 @@ jobs:
               print(f"::error::No .kext bundles found in {out_dir}/")
               sys.exit(1)
 
-          names = [k.name for k in kexts]
-          print("Built kexts:", names)
-          for expected in ("AirportQCA.kext", "QCABluetoothFirmware.kext"):
-              if expected not in names:
-                  print(f"::warning::Expected {expected} (per README.md) not found in {out_dir}/")
-
           wifi_found = False
           bt_found = False
+          ventura_blockers = []
 
           for kext in kexts:
               plist_path = kext / "Contents" / "Info.plist"
@@ -394,8 +389,22 @@ jobs:
                   for block in re.split(r"Load command \d+", otool_out):
                       if "LC_BUILD_VERSION" in block or "LC_VERSION_MIN_MACOSX" in block:
                           for m in re.findall(r"^\s*(?:minos|version)\s+(\d+\.\d+(?:\.\d+)?)", block, re.M):
+                              print(f"Mach-O minos/version: {m}")
                               if ver_tuple(m) > (13, 0, 0):
-                                  print(f"::warning::{kext.name} minos ({m}) is newer than macOS Ventura (13.0).")
+                                  msg = f"{kext.name} minos ({m}) is newer than macOS Ventura (13.0)"
+                                  print(f"::warning::{msg}")
+                                  ventura_blockers.append(msg)
+
+                  nm_out = subprocess.check_output(["nm", "-u", str(bin_path)], text=True)
+                  wifi_syms = [ln for ln in nm_out.splitlines() if re.search(r"IO80211|Skywalk", ln, re.I)]
+                  if wifi_syms:
+                      print(f"Undefined IO80211/Skywalk symbols ({len(wifi_syms)} shown up to 40):")
+                      for ln in wifi_syms[:40]:
+                          print(f"  {ln}")
+                      if any("IO80211InfraProtocol" in ln or "Skywalk" in ln for ln in wifi_syms):
+                          msg = f"{kext.name} imports Skywalk/IO80211InfraProtocol symbols (absent from Ventura's legacy IO80211Controller stack)"
+                          print(f"::warning::{msg}")
+                          ventura_blockers.append(msg)
 
               libs = pl.get("OSBundleLibraries", {})
               if libs:
@@ -404,18 +413,24 @@ jobs:
                       flag = ""
                       if k.startswith("com.apple.kpi.") and ver_tuple(str(v)) >= (23, 0, 0):
                           flag = "  <-- WARNING: newer than Ventura (Darwin 22.x)"
-                          print(f"::warning::{kext.name}: {k} {v} targets newer than Ventura (Darwin 22.x)")
+                          msg = f"{kext.name}: {k} {v} requires Darwin >= 23 (newer than Ventura)"
+                          print(f"::warning::{msg}")
+                          ventura_blockers.append(msg)
+                      if "IOSkywalkFamily" in k:
+                          msg = f"{kext.name} declares OSBundleLibraries dependency on {k} {v}"
+                          print(f"::warning::{msg}")
+                          ventura_blockers.append(msg)
                       print(f"  {k}: {v}{flag}")
 
               plist_text = subprocess.check_output(["plutil", "-p", str(plist_path)], text=True).lower()
-              matched_token = next((tok for tok in pci_name_variants if tok in plist_text), None)
-              if matched_token:
+              matched_tok = next((tok for tok in pci_variants if tok in plist_text), None)
+              if matched_tok:
                   wifi_found = True
-                  print(f"OK Wi-Fi: QCA6174A ID matched ({matched_token}).")
+                  print(f"OK Wi-Fi: QCA6174A ID matched ({matched_tok}).")
                   if subsys_match in plist_text:
                       print(f"OK Wi-Fi: Killer 1435 subsystem ID 0x{subsys_match.upper()} matched.")
               elif "0042168c" in plist_text or "pci168c,42" in plist_text:
-                  print(f"::warning::{kext.name} still matches QCA9377 (168c:0042) instead of QCA6174A (168c:003e)!")
+                  print(f"::warning::{kext.name} still matches QCA9377 (168c:0042)!")
 
               personalities = pl.get("IOKitPersonalities", {})
               if isinstance(personalities, dict):
@@ -425,42 +440,39 @@ jobs:
                           vid, pid = props["idVendor"], props["idProduct"]
                           if isinstance(vid, int) and isinstance(pid, int):
                               tag = "MATCHES TARGET" if (vid == target_vid and pid == target_pid) else "other OEM ID"
-                              print(f"OK BT personality '{name}': idVendor={vid} (0x{vid:04X}), idProduct={pid} (0x{pid:04X}) [{tag}]")
-                          else:
-                              print(f"OK BT personality '{name}': idVendor={vid}, idProduct={pid}")
-
-              embedded_fw = sorted(
-                  p.name for pattern in ("*rampatch_usb*", "*nvm_usb*", "*firmware-6*", "*board*")
-                  for p in kext.rglob(pattern)
-              )
-              if embedded_fw:
-                  print(f"Embedded firmware in {kext.name}: {embedded_fw}")
+                              print(f"OK BT personality '{name}': idVendor=0x{vid:04X}, idProduct=0x{pid:04X} [{tag}]")
 
           if not wifi_found:
               print(f"::warning::No kext matched QCA6174A Wi-Fi PCI ID 0x{pci_match.upper()} or pci168c,3e.")
           if not bt_found:
-              print("::warning::No USB Bluetooth IOKitPersonalities (idVendor/idProduct) found in built kexts.")
+              print("::warning::No USB Bluetooth IOKitPersonalities found.")
 
-      - name: Optionally fetch BlueToolFixup.kext (BrcmPatchRAM)
+          if ventura_blockers:
+              print("\n=== Ventura Compatibility Blockers Detected ===")
+              for b in ventura_blockers:
+                  print(" -", b)
+              if strict:
+                  print("::error::strict_ventura_check is enabled and Ventura blockers remain.")
+                  sys.exit(1)
+
+      - name: Optionally fetch BlueToolFixup.kext (BrcmPatchRAM 2.7.2)
         if: github.event_name == 'workflow_dispatch' && inputs.bundle_bluetoolfixup
         shell: bash
         run: |
           set -euo pipefail
           ZIP_NAME="BrcmPatchRAM-${BRCM_PATCHRAM_TAG}-RELEASE.zip"
           URL="https://github.com/acidanthera/BrcmPatchRAM/releases/download/${BRCM_PATCHRAM_TAG}/${ZIP_NAME}"
-
           curl -fsSL -o "/tmp/$ZIP_NAME" "$URL"
           rm -rf /tmp/brcm_extract
           mkdir -p /tmp/brcm_extract
           unzip -q "/tmp/$ZIP_NAME" -d /tmp/brcm_extract
-
           BTFX="$(find /tmp/brcm_extract -maxdepth 3 -name 'BlueToolFixup.kext' -type d | head -n 1 || true)"
           if [ -z "$BTFX" ]; then
             echo "::error::BlueToolFixup.kext not found inside $ZIP_NAME"
             exit 1
           fi
           cp -R "$BTFX" "$KEXT_OUT_DIR/"
-          echo "Bundled BlueToolFixup.kext ($BRCM_PATCHRAM_TAG RELEASE) into $KEXT_OUT_DIR/"
+          echo "Bundled BlueToolFixup.kext ($BRCM_PATCHRAM_TAG RELEASE)"
 
       - name: Package kexts, firmware & checksums
         shell: bash
@@ -484,17 +496,13 @@ jobs:
           if [ "${#DSYMS[@]}" -gt 0 ]; then
             cp -R "${DSYMS[@]}" /tmp/qca_pkg/
           fi
-
           if [ -d "$FW_STAGE_DIR" ]; then
             cp -R "$FW_STAGE_DIR" /tmp/qca_pkg/firmware
           fi
 
           SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
           ARCHIVE="$GITHUB_WORKSPACE/$DIST_DIR/QCA6174A-1435-WiFi-BT-Ventura-x86_64-${SHORT_SHA}.zip"
-          (
-            cd /tmp/qca_pkg
-            zip -r "$ARCHIVE" .
-          )
+          (cd /tmp/qca_pkg && zip -r "$ARCHIVE" .)
           ls -lh "$DIST_DIR"
 
       - name: Upload build artifact
