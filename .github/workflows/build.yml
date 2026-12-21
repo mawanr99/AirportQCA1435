@@ -28,13 +28,13 @@ permissions:
   contents: read
 
 env:
-  # Killer 1435 / QCNFA344A / QCA6174A PCI IDs (Dell XPS 13 9370)
+  # Confirmed Killer 1435 / QCNFA344A / QCA6174A hw3.2 IDs (Dell XPS 13 9370)
   WIFI_PCI_MATCH: "0x003E168C"
   WIFI_SUBSYS_MATCH: "0x143A1A56"
   WIFI_BOARD_KEY: "bus=pci,vendor=168c,device=003e,subsystem-vendor=1a56,subsystem-device=143a"
   WIFI_FW_DIR: "QCA6174/hw3.0"
 
-  # Placeholder BT USB ID (0x0CF3:0xE300) — update after checking ioreg in Ventura
+  # Killer 1435 / Rome BT USB ID (0x0CF3:0xE300)
   BT_USB_VID_DEC: "3315"
   BT_USB_PID_DEC: "58112"
 
@@ -246,6 +246,76 @@ jobs:
               for p in stage_bt.iterdir():
                   shutil.copy2(p, dst_bt / p.name)
 
+      - name: Patch Info.plist for Killer 1435 (168c:003e) & scan kext/ C++ matches
+        shell: python3 {0}
+        run: |
+          import os
+          import pathlib
+          import plistlib
+          import re
+          import subprocess
+
+          target_pci = os.environ["WIFI_PCI_MATCH"]
+          kext_root = pathlib.Path("kext")
+
+          def patch_node(node):
+              changed = False
+              if isinstance(node, dict):
+                  for k, v in list(node.items()):
+                      if k == "IOPCIMatch" and isinstance(v, str):
+                          if "0042168c" in v.lower():
+                              new_v = re.sub(r"0x0042168c", target_pci, v, flags=re.I)
+                              if new_v != v:
+                                  node[k] = new_v
+                                  changed = True
+                          elif target_pci.lower() not in v.lower():
+                              node[k] = f"{v} {target_pci}".strip()
+                              changed = True
+                      elif k == "IONameMatch":
+                          if isinstance(v, str) and v.lower() in ("pci168c,42", "pci168c,0042"):
+                              node[k] = "pci168c,3e"
+                              changed = True
+                          elif isinstance(v, list):
+                              new_list = [
+                                  "pci168c,3e" if isinstance(x, str) and x.lower() in ("pci168c,42", "pci168c,0042") else x
+                                  for x in v
+                              ]
+                              if new_list != v:
+                                  node[k] = new_list
+                                  changed = True
+                      else:
+                          if patch_node(v):
+                              changed = True
+              elif isinstance(node, list):
+                  for item in node:
+                      if patch_node(item):
+                          changed = True
+              return changed
+
+          for plist_path in sorted(kext_root.rglob("*.plist")):
+              with plist_path.open("rb") as f:
+                  pl = plistlib.load(f)
+              if patch_node(pl):
+                  with plist_path.open("wb") as f:
+                      plistlib.dump(pl, f, sort_keys=False)
+                  subprocess.check_call(["plutil", "-lint", str(plist_path)])
+                  print(f"Patched Wi-Fi PCI match to {target_pci} in {plist_path}")
+
+          print("\n=== C++/Header/Makefile QCA9377 & Firmware References in kext/ ===")
+          pattern = re.compile(r"(0042|qca9377|qca6174|firmware-6|board\.bin|board-2\.bin|ce5)", re.I)
+          for src_path in sorted(kext_root.rglob("*")):
+              if not src_path.is_file():
+                  continue
+              if src_path.suffix.lower() not in (".h", ".hpp", ".c", ".cpp", ".mm", "") and src_path.name != "Makefile":
+                  continue
+              try:
+                  lines = src_path.read_text(errors="replace").splitlines()
+              except Exception:
+                  continue
+              for idx, line in enumerate(lines, 1):
+                  if pattern.search(line):
+                      print(f"{src_path}:{idx}: {line.strip()}")
+
       - name: Build kexts via kext/Makefile (make clean all && make verify)
         shell: bash
         run: |
@@ -328,8 +398,6 @@ jobs:
                                   print(f"::warning::{kext.name} minos ({m}) is newer than macOS Ventura (13.0).")
 
               libs = pl.get("OSBundleLibraries", {})
-              if libs:
-                  print("OSBundleLibraries (Ventura = Darwin 22.x):")
               if libs:
                   print("OSBundleLibraries (Ventura = Darwin 22.x):")
                   for k, v in sorted(libs.items()):
