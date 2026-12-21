@@ -1,4 +1,4 @@
-name: Build QCA6174A Wi-Fi & Rome BT (Killer 1435) x86_64 for Ventura
+name: Build QCA6174A Wi-Fi & Rome BT (Killer 1435) x86_64 for Tahoe
 
 on:
   push:
@@ -23,25 +23,19 @@ on:
         required: false
         default: false
         type: boolean
-      strict_ventura_check:
-        description: "Fail the job if minos > 13.0, KPI >= 23.x, or Skywalk symbols are detected"
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
 
 env:
-  # Confirmed Killer 1435 / QCNFA344A / QCA6174A hw3.2 IDs (Dell XPS 13 9370)
+  # Killer 1435 / QCNFA344A / QCA6174A hw3.2 IDs (Dell XPS 13 9370)
   WIFI_PCI_MATCH: "0x003E168C"
   WIFI_SUBSYS_MATCH: "0x143A1A56"
   WIFI_BOARD_KEY: "bus=pci,vendor=168c,device=003e,subsystem-vendor=1a56,subsystem-device=143a"
   WIFI_FW_DIR: "QCA6174/hw3.0"
 
-  # Confirmed working BT USB match from prior audit (0x0CF3:0xE300)
-  BT_USB_VID_DEC: "3315"
-  BT_USB_PID_DEC: "58112"
+  # Known QCA6174A / Killer 1435 USB Bluetooth IDs to check during audit
+  BT_USB_IDS: "0cf3:e300,0489:e0a2"
 
   # Upstream firmware & repo paths
   LINUX_FW_REPO: "https://gitlab.com/kernel-firmware/linux-firmware.git"
@@ -49,16 +43,15 @@ env:
   REPO_WIFI_FW_DIR: "firmware/ath10k/QCA6174/hw3.0"
   REPO_BT_FW_DIR: "firmware/qca"
 
-  # Build targets (README.md: ARCH=x86_64, BUILD_DIR=../build relative to kext/)
+  # Build targets (kext/Makefile outputs to ../build relative to kext/)
   ARCH: "x86_64"
-  TARGET_MACOS: "13.0"
   KEXT_OUT_DIR: "build"
   DIST_DIR: "dist"
   BRCM_PATCHRAM_TAG: "2.7.2"
 
 jobs:
   build:
-    name: Build x86_64 (Ventura)
+    name: Build x86_64 (Tahoe)
     runs-on: macos-15-intel
 
     steps:
@@ -244,7 +237,7 @@ jobs:
               for p in stage_bt.iterdir():
                   shutil.copy2(p, dst_bt / p.name)
 
-      - name: Patch Killer 1435 PCI match & inspect kext/ for Ventura blockers
+      - name: Patch Killer 1435 PCI match & scan kext/ for QCA6174A port spots
         shell: python3 {0}
         run: |
           import os
@@ -300,10 +293,10 @@ jobs:
               print("\n=== kext/Makefile ===")
               print(mf.read_text(errors="replace"))
 
-          print("\n=== Ventura / Hardware / Firmware Scan in kext/ ===")
+          print("\n=== QCA9377 -> QCA6174A Port Scan in kext/ ===")
           pat = re.compile(
-              r"(0042|qca9377|qca6174|firmware-6|board\.bin|board-2\.bin|ce5|"
-              r"mmacosx-version-min|IO80211InfraProtocol|IOSkywalk|IO80211Controller)",
+              r"(0x0042|0042168c|qca9377|qca6174|firmware-6|board\.bin|board-2\.bin|"
+              r"hw1\.0|hw3\.0|chainmask|ce5|xxd)",
               re.I,
           )
           for src in sorted(kext_root.rglob("*")):
@@ -311,8 +304,7 @@ jobs:
                   continue
               if src.suffix.lower() not in (".h", ".hpp", ".c", ".cpp", ".mm", ".plist") and src.name != "Makefile":
                   continue
-              lines = src.read_text(errors="replace").splitlines()
-              for idx, line in enumerate(lines, 1):
+              for idx, line in enumerate(src.read_text(errors="replace").splitlines(), 1):
                   if pat.search(line):
                       print(f"{src}:{idx}: {line.strip()[:160]}")
 
@@ -321,21 +313,17 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -f "kext/Makefile" ]; then
-            echo "::error::Expected kext/Makefile (per README.md), but it was not found."
+            echo "::error::Expected kext/Makefile, but it was not found."
             exit 1
           fi
 
-          export MACOSX_DEPLOYMENT_TARGET="$TARGET_MACOS"
-          echo "Building with SDKROOT=$SDKROOT ARCH=$ARCH BUILD_DIR=../$KEXT_OUT_DIR MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET"
-
+          echo "Building with SDKROOT=$SDKROOT ARCH=$ARCH BUILD_DIR=../$KEXT_OUT_DIR (Makefile native deployment target)"
           cd kext
           make clean all SDKROOT="$SDKROOT" ARCH="$ARCH" BUILD_DIR="../$KEXT_OUT_DIR"
           make verify SDKROOT="$SDKROOT" ARCH="$ARCH" BUILD_DIR="../$KEXT_OUT_DIR"
           ls -la "../$KEXT_OUT_DIR"
 
-      - name: Audit x86_64 slice, Ventura KPIs, Skywalk symbols, PCI IDs & BT USB IDs
-        env:
-          STRICT_VENTURA: ${{ inputs.strict_ventura_check }}
+      - name: Audit x86_64 slice, Tahoe Skywalk KPIs, PCI IDs & BT USB IDs
         shell: python3 {0}
         run: |
           import os
@@ -349,13 +337,11 @@ jobs:
           pci_match = os.environ["WIFI_PCI_MATCH"].lower().replace("0x", "")
           subsys_match = os.environ["WIFI_SUBSYS_MATCH"].lower().replace("0x", "")
           pci_variants = (pci_match, "pci168c,3e", "pci168c,003e")
-          target_vid = int(os.environ["BT_USB_VID_DEC"])
-          target_pid = int(os.environ["BT_USB_PID_DEC"])
-          strict = os.environ.get("STRICT_VENTURA", "").lower() == "true"
-
-          def ver_tuple(v):
-              nums = [int(x) for x in re.findall(r"\d+", v)]
-              return tuple((nums + [0, 0, 0])[:3])
+          target_bt_ids = {
+              tuple(int(part, 16) for part in pair.split(":"))
+              for pair in os.environ["BT_USB_IDS"].split(",")
+              if pair.strip()
+          }
 
           kexts = sorted(p for p in out_dir.glob("*.kext") if p.is_dir())
           if not kexts:
@@ -364,7 +350,6 @@ jobs:
 
           wifi_found = False
           bt_found = False
-          ventura_blockers = []
 
           for kext in kexts:
               plist_path = kext / "Contents" / "Info.plist"
@@ -390,37 +375,18 @@ jobs:
                       if "LC_BUILD_VERSION" in block or "LC_VERSION_MIN_MACOSX" in block:
                           for m in re.findall(r"^\s*(?:minos|version)\s+(\d+\.\d+(?:\.\d+)?)", block, re.M):
                               print(f"Mach-O minos/version: {m}")
-                              if ver_tuple(m) > (13, 0, 0):
-                                  msg = f"{kext.name} minos ({m}) is newer than macOS Ventura (13.0)"
-                                  print(f"::warning::{msg}")
-                                  ventura_blockers.append(msg)
 
                   nm_out = subprocess.check_output(["nm", "-u", str(bin_path)], text=True)
-                  wifi_syms = [ln for ln in nm_out.splitlines() if re.search(r"IO80211|Skywalk", ln, re.I)]
-                  if wifi_syms:
-                      print(f"Undefined IO80211/Skywalk symbols ({len(wifi_syms)} shown up to 40):")
-                      for ln in wifi_syms[:40]:
-                          print(f"  {ln}")
-                      if any("IO80211InfraProtocol" in ln or "Skywalk" in ln for ln in wifi_syms):
-                          msg = f"{kext.name} imports Skywalk/IO80211InfraProtocol symbols (absent from Ventura's legacy IO80211Controller stack)"
-                          print(f"::warning::{msg}")
-                          ventura_blockers.append(msg)
+                  skywalk_syms = [ln for ln in nm_out.splitlines() if re.search(r"IO80211InfraProtocol|Skywalk", ln, re.I)]
+                  if skywalk_syms:
+                      print(f"OK Tahoe Skywalk/IO80211InfraProtocol imports present ({len(skywalk_syms)} symbols).")
 
               libs = pl.get("OSBundleLibraries", {})
               if libs:
-                  print("OSBundleLibraries (Ventura = Darwin 22.x):")
+                  print("OSBundleLibraries:")
                   for k, v in sorted(libs.items()):
-                      flag = ""
-                      if k.startswith("com.apple.kpi.") and ver_tuple(str(v)) >= (23, 0, 0):
-                          flag = "  <-- WARNING: newer than Ventura (Darwin 22.x)"
-                          msg = f"{kext.name}: {k} {v} requires Darwin >= 23 (newer than Ventura)"
-                          print(f"::warning::{msg}")
-                          ventura_blockers.append(msg)
-                      if "IOSkywalkFamily" in k:
-                          msg = f"{kext.name} declares OSBundleLibraries dependency on {k} {v}"
-                          print(f"::warning::{msg}")
-                          ventura_blockers.append(msg)
-                      print(f"  {k}: {v}{flag}")
+                      tag = " [OK - Tahoe Skywalk]" if "IOSkywalkFamily" in k else ""
+                      print(f"  {k}: {v}{tag}")
 
               plist_text = subprocess.check_output(["plutil", "-p", str(plist_path)], text=True).lower()
               matched_tok = next((tok for tok in pci_variants if tok in plist_text), None)
@@ -436,24 +402,16 @@ jobs:
               if isinstance(personalities, dict):
                   for name, props in personalities.items():
                       if isinstance(props, dict) and "idVendor" in props and "idProduct" in props:
-                          bt_found = True
                           vid, pid = props["idVendor"], props["idProduct"]
                           if isinstance(vid, int) and isinstance(pid, int):
-                              tag = "MATCHES TARGET" if (vid == target_vid and pid == target_pid) else "other OEM ID"
+                              bt_found = True
+                              tag = "MATCHES KILLER 1435" if (vid, pid) in target_bt_ids else "other OEM ID"
                               print(f"OK BT personality '{name}': idVendor=0x{vid:04X}, idProduct=0x{pid:04X} [{tag}]")
 
           if not wifi_found:
               print(f"::warning::No kext matched QCA6174A Wi-Fi PCI ID 0x{pci_match.upper()} or pci168c,3e.")
           if not bt_found:
               print("::warning::No USB Bluetooth IOKitPersonalities found.")
-
-          if ventura_blockers:
-              print("\n=== Ventura Compatibility Blockers Detected ===")
-              for b in ventura_blockers:
-                  print(" -", b)
-              if strict:
-                  print("::error::strict_ventura_check is enabled and Ventura blockers remain.")
-                  sys.exit(1)
 
       - name: Optionally fetch BlueToolFixup.kext (BrcmPatchRAM 2.7.2)
         if: github.event_name == 'workflow_dispatch' && inputs.bundle_bluetoolfixup
@@ -482,33 +440,35 @@ jobs:
           rm -rf /tmp/qca_pkg
           mkdir -p /tmp/qca_pkg
 
-          shopt -s nullglob
-          KEXTS=("$KEXT_OUT_DIR"/*.kext)
-          DSYMS=("$KEXT_OUT_DIR"/*.dSYM)
-          shopt -u nullglob
-
-          if [ "${#KEXTS[@]}" -eq 0 ]; then
+          FOUND_KEXT=0
+          for k in "$KEXT_OUT_DIR"/*.kext; do
+            [ -d "$k" ] || continue
+            cp -R "$k" /tmp/qca_pkg/
+            FOUND_KEXT=1
+          done
+          if [ "$FOUND_KEXT" -eq 0 ]; then
             echo "::error::No .kext bundles found in $KEXT_OUT_DIR/"
             exit 1
           fi
 
-          cp -R "${KEXTS[@]}" /tmp/qca_pkg/
-          if [ "${#DSYMS[@]}" -gt 0 ]; then
-            cp -R "${DSYMS[@]}" /tmp/qca_pkg/
-          fi
+          for d in "$KEXT_OUT_DIR"/*.dSYM; do
+            [ -d "$d" ] || continue
+            cp -R "$d" /tmp/qca_pkg/
+          done
+
           if [ -d "$FW_STAGE_DIR" ]; then
             cp -R "$FW_STAGE_DIR" /tmp/qca_pkg/firmware
           fi
 
           SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
-          ARCHIVE="$GITHUB_WORKSPACE/$DIST_DIR/QCA6174A-1435-WiFi-BT-Ventura-x86_64-${SHORT_SHA}.zip"
+          ARCHIVE="$GITHUB_WORKSPACE/$DIST_DIR/QCA6174A-1435-WiFi-BT-Tahoe-x86_64-${SHORT_SHA}.zip"
           (cd /tmp/qca_pkg && zip -r "$ARCHIVE" .)
           ls -lh "$DIST_DIR"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
-          name: QCA6174A-1435-WiFi-BT-Ventura-x86_64
+          name: QCA6174A-1435-WiFi-BT-Tahoe-x86_64
           path: ${{ env.DIST_DIR }}/*.zip
           if-no-files-found: error
           retention-days: 14
