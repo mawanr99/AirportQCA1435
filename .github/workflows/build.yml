@@ -330,6 +330,8 @@ jobs:
               libs = pl.get("OSBundleLibraries", {})
               if libs:
                   print("OSBundleLibraries (Ventura = Darwin 22.x):")
+              if libs:
+                  print("OSBundleLibraries (Ventura = Darwin 22.x):")
                   for k, v in sorted(libs.items()):
                       flag = ""
                       if k.startswith("com.apple.kpi.") and ver_tuple(str(v)) >= (23, 0, 0):
